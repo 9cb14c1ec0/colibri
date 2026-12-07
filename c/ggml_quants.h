@@ -43,8 +43,11 @@
  * The kernels under it give the AVX2 kernels' bits: the same int32 lanes, the same
  * float steps in the same order. */
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && \
-    defined(__AVX512VNNI__) && defined(__AVX512VBMI__) && defined(__FMA__)
+    defined(__AVX512VNNI__) && defined(__FMA__) && !defined(GQ_NO512)
 #define GQ_VNNI512 1
+#if defined(__AVX512VBMI__)
+#define GQ_VBMI512 1   /* only gq_dot_q2_0_512 (vpmultishiftqb) needs VBMI */
+#endif
 #endif
 /* |w| (unsigned) times sign(x, w), the four products of each int32 lane summed: one
  * vpdpbusd where AVX-VNNI or AVX-512 VL has it (Alder Lake, Zen 4), else maddubs then
@@ -1615,6 +1618,18 @@ static inline void gq_lane_sums(const int8_t *q, int64_t n, int32_t *l4) {
 #endif
     for (; k < n / 4; k++) l4[k] = (int32_t)q[4 * k] + q[4 * k + 1] + q[4 * k + 2] + q[4 * k + 3];
 }
+/* room for S x I codes (as gq_act_set makes), the shape set, nothing quantized: 0, or -1 */
+static int gq_act_reserve(gq_act *a, int S, int I) {
+    if ((int64_t)S * I > a->cap) {
+        free(a->q); free(a->d); free(a->s); free(a->l4);
+        a->cap = S * I; a->q = (int8_t *)malloc((size_t)a->cap); a->d = (float *)malloc((size_t)(a->cap / 32 + 1) * sizeof(float));
+        a->s = (int32_t *)malloc((size_t)(a->cap / 16 + 1) * sizeof(int32_t));
+        a->l4 = (int32_t *)malloc((size_t)(a->cap / 4 + 1) * sizeof(int32_t));
+        if (!a->q || !a->d || !a->s || !a->l4) { a->cap = 0; return -1; }
+    }
+    a->S = S; a->I = I;
+    return 0;
+}
 static int gq_act_set(gq_act *a, const float *x, int S, int I) {
     if ((int64_t)S * I > a->cap) {
         free(a->q); free(a->d); free(a->s); free(a->l4);
@@ -1765,7 +1780,7 @@ static inline __attribute__((always_inline)) void gq_dot_q2_0_body(float *y, int
     }
     for (int s = 0; s < S; s++) y[(int64_t)s * ystride] = GQ_HSUM8(vacc[s]);
 }
-#ifdef GQ_VNNI512
+#ifdef GQ_VBMI512
 /* Q2_0 on AVX-512: element e of a block is bits 2e..2e+1 of its 16 code bytes, so one
  * vpmultishiftqb lifts the 64 codes into 64 bytes (qword j of the result reads bits 16j
  * on of the stream, which the qword permute puts in its lane) and vpdpbusd multiplies the
@@ -2284,7 +2299,9 @@ GQ_EXACT_FN static int gq_row_512(float *y, int ystride, const gq_act *a, const 
 #endif
 static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint8_t *row, int t, int I) {
 #ifdef GQ_VNNI512
+#ifdef GQ_VBMI512
     if (t == GQ_Q2_0 && I % 64 == 0 && a->l4) { gq_dot_q2_0_512(y, ystride, row, a, I); return; }
+#endif
     if (gq_row_512(y, ystride, a, row, t, I)) return;
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
@@ -2926,6 +2943,12 @@ static int gq_r16_dequant_row(int t, const uint8_t *W, int64_t row, float *out, 
 }
 #ifdef GQ_VNNI512
 /* The kernels: 16 rows of one group (y[s * ystride + r]) against S <= 8 activation rows. */
+/* GQ_DP_SPLIT (1): a 32-element sub-block's eight dpbusd as four independent chains of two
+ * whose int32 sums are added at the end (exact: the same p_), not one chain of eight (40 cycles
+ * of latency a row and sub-block, more than the out-of-order window hides at 2-3 rows) */
+#ifndef GQ_DP_SPLIT
+#define GQ_DP_SPLIT 1
+#endif
 #define GQ_R16_ARGS float *y, int ystride, const uint8_t *grp, const int8_t *xq, const float *dx, const int32_t *xs, int I, const int S
 #define GQ_R16_FN static inline __attribute__((always_inline)) void
 #define GQ_R16_X4(xb, j) _mm512_set1_epi32(gq_ld32((xb) + 4 * (j)))
@@ -2934,8 +2957,19 @@ static int gq_r16_dequant_row(int t, const uint8_t *W, int64_t row, float *out, 
 #define GQ_R16_ACC32(c, sv, MIN, nv, BIAS) \
     for (int s = 0; s < S; s++) { \
         const int8_t *xb_ = xq + (int64_t)s * I + 32 * (int64_t)g32; \
-        __m512i p_ = _mm512_dpbusd_epi32(_mm512_setzero_si512(), (c)[0], GQ_R16_X4(xb_, 0)); \
+        __m512i p_; \
+        if (GQ_DP_SPLIT) { /* four chains of two, summed: int32 adds (mod 2^32) in any order, the same p_ */ \
+            __m512i q0_ = _mm512_dpbusd_epi32(_mm512_setzero_si512(), (c)[0], GQ_R16_X4(xb_, 0)); \
+            __m512i q1_ = _mm512_dpbusd_epi32(_mm512_setzero_si512(), (c)[1], GQ_R16_X4(xb_, 1)); \
+            __m512i q2_ = _mm512_dpbusd_epi32(_mm512_setzero_si512(), (c)[2], GQ_R16_X4(xb_, 2)); \
+            __m512i q3_ = _mm512_dpbusd_epi32(_mm512_setzero_si512(), (c)[3], GQ_R16_X4(xb_, 3)); \
+            q0_ = _mm512_dpbusd_epi32(q0_, (c)[4], GQ_R16_X4(xb_, 4)); q1_ = _mm512_dpbusd_epi32(q1_, (c)[5], GQ_R16_X4(xb_, 5)); \
+            q2_ = _mm512_dpbusd_epi32(q2_, (c)[6], GQ_R16_X4(xb_, 6)); q3_ = _mm512_dpbusd_epi32(q3_, (c)[7], GQ_R16_X4(xb_, 7)); \
+            p_ = _mm512_add_epi32(_mm512_add_epi32(q0_, q1_), _mm512_add_epi32(q2_, q3_)); \
+        } else { \
+        p_ = _mm512_dpbusd_epi32(_mm512_setzero_si512(), (c)[0], GQ_R16_X4(xb_, 0)); \
         for (int j_ = 1; j_ < 8; j_++) p_ = _mm512_dpbusd_epi32(p_, (c)[j_], GQ_R16_X4(xb_, j_)); \
+        } \
         const int32_t *x16_ = xs + (int64_t)s * (I / 16) + 2 * (int64_t)g32; const int32_t x32_ = x16_[0] + x16_[1]; \
         const float d_ = dx[(int64_t)s * (I / 32) + g32]; \
         if ((BIAS) != 0) p_ = _mm512_sub_epi32(p_, _mm512_set1_epi32((BIAS) * x32_)); \
@@ -2955,6 +2989,20 @@ static int gq_r16_dequant_row(int t, const uint8_t *W, int64_t row, float *out, 
         const __m512 t_ = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p1_), (sv1), _mm512_mul_ps(_mm512_cvtepi32_ps(p0_), (sv0))); \
         acc[s] = _mm512_fmadd_ps(t_, _mm512_set1_ps(dx[(int64_t)s * (I / 32) + g32]), acc[s]); \
     }
+/* GQ_PF_DIST (0: off): the R16 kernels prefetch the block GQ_PF_DIST blocks ahead of the one
+ * they read, a line at a time, with hint GQ_PF_HINT. A decode thread streams its groups once a
+ * step; past each 4 KiB page the hardware prefetcher starts over. Prefetching changes no value. */
+#ifndef GQ_PF_DIST
+#define GQ_PF_DIST 2
+#endif
+#ifndef GQ_PF_HINT
+#define GQ_PF_HINT _MM_HINT_T0
+#endif
+#if GQ_PF_DIST > 0
+#define GQ_PF_BLOCK(o, bytes) do { const char *pf_ = (const char *)(o) + (int64_t)GQ_PF_DIST * (bytes);         for (int l_ = 0; l_ < (bytes); l_ += 64) _mm_prefetch(pf_ + l_, GQ_PF_HINT); } while (0)
+#else
+#define GQ_PF_BLOCK(o, bytes) do { } while (0)
+#endif
 #define GQ_R16_ZERO __m512 acc[8]; for (int s = 0; s < S; s++) acc[s] = _mm512_setzero_ps();
 #define GQ_R16_STORE for (int s = 0; s < S; s++) _mm512_storeu_ps(y + (int64_t)s * ystride, acc[s]);
 #define GQ_R16_SC8(p) _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(p))))
@@ -2986,12 +3034,20 @@ GQ_R16_FN gq_r16_q2_0(GQ_R16_ARGS) {
 /* Q4_K / Q5_K: d, dmin, the eight sub-blocks' scales and mins (a byte a row), Q5_K's high
  * bits (quad j of qh: bit ib = sub-block ib), then the nibbles: sub-blocks 2c and 2c+1 are
  * the low and high nibbles of the same 32 bytes */
+/* GQ_PF45_DIST: the Q4_K / Q5_K kernel prefetches the block that many blocks ahead (the next
+ * group's, past a group's end: the groups of a row range are adjacent), a line at a time */
+#ifndef GQ_PF45_DIST
+#define GQ_PF45_DIST 1
+#endif
 GQ_R16_FN gq_r16_q45_k(GQ_R16_ARGS, const int five) {
     const int gb = five ? 2880 : 2368, qo = five ? 832 : 320;
     const __m512i m4 = _mm512_set1_epi8(0x0F), sixteen = _mm512_set1_epi8(16);
     GQ_R16_ZERO
     for (int b = 0; b < I / 256; b++) {
         const uint8_t *o = grp + (int64_t)b * gb;
+#if GQ_PF45_DIST > 0
+        { const char *pf_ = (const char *)o + (int64_t)GQ_PF45_DIST * gb; for (int l_ = 0; l_ < gb; l_ += 64) _mm_prefetch(pf_ + l_, GQ_PF_HINT); }
+#endif
         const __m512 dv = GQ_R16_D(o), mv = GQ_R16_D(o + 32);
         if (five) {
         _Pragma("GCC unroll 8")   /* GQ_UNROLL_IB */
@@ -3029,6 +3085,7 @@ GQ_R16_FN gq_r16_q6_k(GQ_R16_ARGS) {
     GQ_R16_ZERO
     for (int b = 0; b < I / 256; b++) {
         const uint8_t *o = grp + (int64_t)b * 3360;
+        GQ_PF_BLOCK(o, 3360);
         const __m512 dv = GQ_R16_D(o);
         _Pragma("GCC unroll 8")   /* GQ_UNROLL_IB */
         for (int ib = 0; ib < 8; ib++) {
@@ -3257,11 +3314,18 @@ GQ_R16_FN gq_r16_iq1_s(GQ_R16_ARGS) { gq_r16_iq1p(y, ystride, grp, xq, dx, xs, I
 GQ_R16_FN gq_r16_iq1_m(GQ_R16_ARGS) { gq_r16_iq1p(y, ystride, grp, xq, dx, xs, I, S, 1); }
 GQ_R16_FN gq_r16_iq2_xxs(GQ_R16_ARGS) { gq_r16_iq2p(y, ystride, grp, xq, dx, xs, I, S, 0); }
 GQ_R16_FN gq_r16_iq2_xs(GQ_R16_ARGS) { gq_r16_iq2p(y, ystride, grp, xq, dx, xs, I, S, 1); }
-/* Q8_0: d, then the 32 bytes ^ 0x80 (w + 128) as 8 quads */
+/* Q8_0: d, then the 32 bytes ^ 0x80 (w + 128) as 8 quads. GQ_PF8_DIST: the block that many
+ * blocks ahead prefetched, a line at a time (the next group's past a group's end) */
+#ifndef GQ_PF8_DIST
+#define GQ_PF8_DIST 4
+#endif
 GQ_R16_FN gq_r16_q8_0(GQ_R16_ARGS) {
     GQ_R16_ZERO
     for (int b = 0; b < I / 32; b++) {
         const uint8_t *o = grp + (int64_t)b * 544; const int g32 = b;
+#if GQ_PF8_DIST > 0
+        { const char *pf_ = (const char *)o + (int64_t)GQ_PF8_DIST * 544; for (int l_ = 0; l_ < 544; l_ += 64) _mm_prefetch(pf_ + l_, GQ_PF_HINT); }
+#endif
         const __m512 dv = GQ_R16_D(o);
         __m512i c[8];
         for (int j = 0; j < 8; j++) c[j] = _mm512_loadu_si512(o + 32 + 64 * j);

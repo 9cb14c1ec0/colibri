@@ -1015,9 +1015,15 @@ static void q38_vocab_decide(Model *m, const char *snap) {
     card = q38cc_env_on();
 #endif
     if (!m->lm_head.q8 && !card) {
-        fprintf(stderr, "[qwen38 MTP] draft vocabulary: the lm_head has no int8 rows on the host, "
-                        "so the head scores the whole vocabulary (Q38_MTP_VOCAB=0 silences this)\n");
-        return;
+        const char *di = getenv("Q38_DRAFT_I8");
+        if (di && *di && *di != '0' && m->lm_head.kind == Q38_WEIGHT_GGML && m->lm_head.data) {
+            q38_draft_i8_build(m);   /* Q38_DRAFT_I8=1: int8 rows for the list, the drafts' only reader */
+        } else {
+            fprintf(stderr, "[qwen38 MTP] draft vocabulary: the lm_head has no int8 rows on the host, "
+                            "so the head scores the whole vocabulary (Q38_MTP_VOCAB=0 silences this; "
+                            "Q38_DRAFT_I8=1 makes int8 rows for the list)\n");
+            return;
+        }
     }
     char *counts = q38_state_path(snap, "COLI_VOCAB_USAGE", ".coli_vocab");
     char *usage = q38_state_path(snap, "COLI_USAGE", ".coli_usage");
@@ -1301,7 +1307,7 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
         int max_spec = 1 + (sp->on ? (sp->depth ? sp->depth : (q38_df_on() ? Q38_SPEC_ROWS - 1 : 3)) : 0);
         if (sp->lookup && 1 + sp->lookup_max > max_spec) max_spec = 1 + sp->lookup_max;
         sp->greedy = !(getenv("DUMP") && *getenv("DUMP")) && (!g_capture_last_logit || n_new - 1 - s > max_spec);
-        logit = q38_spec_step(m, sp, best, len - 1, n_new - 1 - s);
+        logit = q38_spec_step_team(m, sp, best, len - 1, n_new - 1 - s);
         picked = logit ? sp->next_tok : -1;
     }
     q38_spec_end(m, sp);
@@ -2110,6 +2116,9 @@ static int q38_format_expert_split(char *out,size_t capacity,const char *id,cons
  * experts came from. The process-wide prefill/decode banks (tm_report) print only at exit,
  * which a serve process stopped by its gateway never reaches. */
 static void q38_report_request_split(const Model *m,const Q38ReqClock *clk,const char *id){
+    q38_mmprof_report();
+    q38_moeprof_report();
+    q38_trace_report();
     if(!q38_tm_enabled())return;
     Q38Timers prefill=q38_tm_delta(&clk->prefill_timers,&clk->timers);
     Q38Timers decode=q38_tm_delta(&m->timers,&clk->prefill_timers);
@@ -3296,7 +3305,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
          * would only run a decode pass that prefill repeats. */
         if(s == q->max_tok - 1) break;
         if(m->draft_vocab)draft_vocab_count_token(m->draft_vocab,tk);
-        lo = q38_spec_step(m, &spec, tk, np+s, q->max_tok-1-s);
+        lo = q38_spec_step_team(m, &spec, tk, np+s, q->max_tok-1-s);
         picked = lo ? spec.next_tok : -1;
     }
     q38_spec_end(m, &spec);
@@ -4073,6 +4082,25 @@ int main(int argc, char **argv) {
         if(!dev)q38_trunk_q8_interleave(&m);
     }
     fprintf(stderr, "resident weights loaded in %.1fs | RSS after load: %.2f GB\n", m.dense_load_s, rss_gb());
+    q38_numa_init();   /* Q38_NUMA=1: before the preload, whose reads it places */
+    {   /* Q38_PRELOAD=1: every routed expert of every layer into the RAM cache now, one parallel
+         * batch a layer, so no request waits on an expert read (each a direct read of the disk
+         * under Q38_DIRECT) or its interleave. Only when the cache holds a whole layer. */
+        const char *pe = getenv("Q38_PRELOAD");
+        if (pe && *pe && *pe != '0' && g_q38_gguf && !qt_ready()) {
+            const int E = m.c.experts; double t0 = now_s(); int done = 0;
+            int *all = (int *)malloc((size_t)E * sizeof(int)); Slot **sel = (Slot **)malloc((size_t)E * sizeof(Slot *));
+            for (int e = 0; e < E; e++) all[e] = e;
+            for (int L = 0; L < m.c.layers; L++) {
+                if (m.cache[L].cap < E) { fprintf(stderr, "[qwen38] Q38_PRELOAD: layer %d caches %d of %d experts; stopping\n", L, m.cache[L].cap, E); break; }
+                if (q38_expert_get_batch(&m, L, all, E, sel)) done++;
+            }
+            free(all); free(sel);
+            m.hits = m.miss = 0;
+            fprintf(stderr, "[qwen38] Q38_PRELOAD: %d of %d layers' experts in RAM in %.1fs | RSS %.2f GB\n",
+                    done, m.c.layers, now_s() - t0, rss_gb());
+        }
+    }
 
     /* coli serve mode: speak the gateway wire protocol instead of argv
      * generation. AFTER the tier init: serve sessions ride the VRAM experts
